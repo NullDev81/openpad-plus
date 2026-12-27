@@ -1,0 +1,22 @@
+[package]
+name = "openpad-plus-ui"
+description = "Desktop UI shell for OpenPad+"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "openpad-plus"
+path = "src/main.rs"
+
+[dependencies]
+openpad-plus-core = { version = "2.13.0", path = "../openpad-plus-core" }
+openpad-plus-engines = { version = "2.13.0", path = "../openpad-plus-engines" }
+gpui.workspace = true
+gpui_platform.workspace = true
+serde.workspace = true
+rfd.workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "openpad-plus-core"
+description = "Core rope document buffer, CRC32 write-ahead journal, undo tree, search, macro, and file I/O for OpenPad+"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+ropey.workspace = true
+fancy-regex.workspace = true
+memmap2.workspace = true
+rayon.workspace = true

@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = ["crates/openpad-plus-core", "crates/openpad-plus-engines", "crates/openpad-plus-ui"]
+
+[workspace.package]
+version = "2.13.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/NullDev81/openpad-plus"
+keywords = ["editor", "notepad", "gpui", "rust", "text-editor"]
+categories = ["text-editors"]
+
+[workspace.dependencies]
+ropey = { version = "1.6", default-features = false, features = ["simd"] }
+fancy-regex = { version = "0.14", default-features = false, features = ["std", "perf", "unicode"] }
+similar = { version = "2.7", default-features = false, features = ["text"] }
+serde_json = { version = "1.0", default-features = false, features = ["std"] }
+encoding_rs = { version = "0.8", default-features = false, features = ["alloc"] }
+chardetng = "0.1"
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+memmap2 = "0.9"
+rayon = "1.10"
+serde = { version = "1.0", default-features = false, features = ["std", "derive"] }
+rfd = "0.15"
+tree-sitter = { version = "0.24", default-features = false, features = ["std"] }
+tree-sitter-rust = "0.23"
+tree-sitter-json = "0.24"
+tree-sitter-python = "0.23"
+tree-sitter-javascript = "0.23"
+tree-sitter-c = "0.23"
+tree-sitter-html = "0.23.2"
+tree-sitter-css = "0.23"
+tree-sitter-yaml = "0.7.2"
+tree-sitter-bash = "0.23"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
