@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/openpad-plus-core", "crates/openpad-plus-engines", "crates/openpad-plus-ui"]
 
 [workspace.package]
-version = "2.13.0"
+version = "2.13.1"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/NullDev81/openpad-plus"

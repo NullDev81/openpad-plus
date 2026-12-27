@@ -2935,7 +2935,7 @@ impl OpenPadPlusApp {
                 div()
                     .text_size(px(12.5))
                     .text_color(rgba(palette.text_secondary))
-                    .child("v2.13.0 • Apache-2.0 • Open Source Pure Rust")
+                    .child("v2.13.1 • Apache-2.0 • Open Source Pure Rust")
                     .into_any_element(),
             ))
     }
