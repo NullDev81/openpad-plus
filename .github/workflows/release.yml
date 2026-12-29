@@ -1,0 +1,43 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release binary
+        shell: pwsh
+        run: |
+          $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=/build"
+          cargo build --release --locked
+      - name: Package zip and checksums
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $dist = "dist"
+          $stage = Join-Path $dist "stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target\release\openpad-plus.exe" (Join-Path $stage "openpad-plus.exe")
+          if (Test-Path "README.md") { Copy-Item "README.md" (Join-Path $stage "README.md") }
+          if (Test-Path "LICENSE") { Copy-Item "LICENSE" (Join-Path $stage "LICENSE") }
+          $zip = Join-Path $dist "openpad-plus-$tag-windows-x64.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
+          Remove-Item $stage -Recurse -Force
+          $exeHash = (Get-FileHash "target\release\openpad-plus.exe" -Algorithm SHA256).Hash.ToLower()
+          $zipHash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          $sums = "$exeHash  openpad-plus.exe`r`n$zipHash  openpad-plus-$tag-windows-x64.zip`r`n"
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "$dist\SHA256SUMS.txt"), $sums, (New-Object System.Text.UTF8Encoding($false)))
+      - name: Upload GitHub Release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/openpad-plus-${{ github.ref_name }}-windows-x64.zip
+            dist/SHA256SUMS.txt
