@@ -1,4 +1,4 @@
-use crate::tabs::{TabState, ThemePalette, lang_badge_color};
+use crate::tabs::{TabState, ThemePalette, UI_FONT, lang_badge_color};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use openpad_plus_engines::encoding::LineEnding;
@@ -71,7 +71,7 @@ where
         .bg(rgba(palette.chrome))
         .border_t_1()
         .border_color(rgba(palette.hairline))
-        .font_family("Segoe UI")
+        .font_family(UI_FONT)
         .text_size(px(12.))
         .text_color(rgba(palette.text_secondary))
         .child(
@@ -108,23 +108,24 @@ where
                             .px(px(8.))
                             .py(px(1.))
                             .rounded(px(999.))
-                            .bg(rgba(0xF38BA828))
+                            .bg(rgba(palette.danger_bg))
                             .border_1()
-                            .border_color(rgba(0xF38BA888))
+                            .border_color(rgba(palette.danger_border))
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap(px(5.))
-                            .child(div().size(px(6.)).rounded(px(999.)).bg(rgb(0xF38BA8)))
+                            .child(
+                                div()
+                                    .size(px(6.))
+                                    .rounded(px(999.))
+                                    .bg(rgba(palette.danger)),
+                            )
                             .child(
                                 div()
                                     .text_size(px(11.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if palette.is_light {
-                                        rgb(0xBE123C)
-                                    } else {
-                                        rgb(0xF38BA8)
-                                    })
+                                    .text_color(rgba(palette.danger))
                                     .child("REC"),
                             ),
                     )

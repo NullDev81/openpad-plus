@@ -2,8 +2,8 @@ use crate::editor_view::{EditorEvent, EditorView};
 use crate::palette::{CommandPalette, PaletteCommand};
 use crate::status_bar::render_status_bar;
 use crate::tabs::{
-    AppSettings, RecentFiles, SmoothScroller, StartupMode, TabState, ThemePalette, ThemeTone,
-    session_dir, sync_run_on_startup, wal_path_for,
+    AppSettings, DEFAULT_EDITOR_FONT, DEFAULT_FONT_SIZE, RecentFiles, SmoothScroller, StartupMode,
+    TabState, ThemePalette, ThemeTone, UI_FONT, session_dir, sync_run_on_startup, wal_path_for,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -12,13 +12,14 @@ use openpad_plus_core::search::{find_all_str, replace_all};
 use openpad_plus_engines::diff::{DiffCache, DiffLine, DiffTag};
 use openpad_plus_engines::encoding::LineEnding;
 use openpad_plus_engines::hex_view::{format_hex_slice, total_hex_pages};
-use openpad_plus_engines::json_engine::JsonTreeCache;
+use openpad_plus_engines::json_engine::{JsonTreeCache, MAX_JSON_BYTES};
 use std::path::PathBuf;
 
 const DIFF_ROW_HEIGHT: f32 = 22.0;
 const JSON_ROW_HEIGHT: f32 = 26.0;
 const PANEL_OVERSCAN: usize = 3;
 const MAX_DIFF_BYTES: usize = 4 * 1024 * 1024;
+const MAX_FIND_FILE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_FIND_QUERY_LEN: usize = 1024;
 const MAX_GOTO_INPUT_LEN: usize = 16;
 const MAX_FONT_INPUT_LEN: usize = 64;
@@ -331,6 +332,7 @@ pub struct OpenPadPlusApp {
     palette_focus: FocusHandle,
     find: FindBarState,
     find_focus: FocusHandle,
+    status_notice: Option<(String, bool)>,
     _editor_sub: Subscription,
 }
 
@@ -347,6 +349,7 @@ impl OpenPadPlusApp {
 
         let mut tabs = Vec::new();
         let mut max_id = 0u64;
+        let mut status_notice = None;
         for tab in recovered {
             max_id = max_id.max(tab.id);
             tabs.push(cx.new(|_| tab));
@@ -360,8 +363,19 @@ impl OpenPadPlusApp {
                     let fb_dir = std::env::temp_dir()
                         .join(format!("openpad-plus-fallback-{}", std::process::id()));
                     let _ = std::fs::create_dir_all(&fb_dir);
-                    TabState::new(1, "Untitled 1", wal_path_for(&fb_dir, 1))
-                        .unwrap_or_else(|e| panic!("unable to open even temp fallback WAL: {e}"))
+                    let fb_wal = wal_path_for(&fb_dir, 1);
+                    match TabState::new(1, "Untitled 1", fb_wal.clone()) {
+                        Ok(tab) => tab,
+                        Err(e) => {
+                            status_notice = Some((
+                                format!(
+                                    "Session journal unavailable ({e}); edits stay in memory until saved."
+                                ),
+                                true,
+                            ));
+                            TabState::new_in_memory(1, "Untitled 1", fb_wal)
+                        }
+                    }
                 }
             };
             tabs.push(cx.new(|_| initial));
@@ -400,7 +414,7 @@ impl OpenPadPlusApp {
                     cx.notify();
                 }
                 EditorEvent::ZoomDelta(delta) => this.adjust_font_size(*delta as f32, cx),
-                EditorEvent::ZoomReset => this.set_font_size(15.0, cx),
+                EditorEvent::ZoomReset => this.set_font_size(DEFAULT_FONT_SIZE, cx),
             });
 
         editor.clone().update(cx, |ed, cx| ed.focus(window, cx));
@@ -444,6 +458,7 @@ impl OpenPadPlusApp {
             palette_focus: cx.focus_handle(),
             find: FindBarState::default(),
             find_focus: cx.focus_handle(),
+            status_notice,
             _editor_sub: editor_sub,
         }
     }
@@ -485,7 +500,7 @@ impl OpenPadPlusApp {
 
     fn set_font_family(&mut self, family: String, cx: &mut Context<Self>) {
         let val = if family.trim().is_empty() {
-            "Consolas".to_owned()
+            DEFAULT_EDITOR_FONT.to_owned()
         } else {
             family.trim().to_owned()
         };
@@ -527,25 +542,33 @@ impl OpenPadPlusApp {
     fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        if let Ok(tab) = TabState::new(
-            id,
-            format!("Untitled {id}"),
-            wal_path_for(&self.session_path, id),
-        ) {
-            let entity = cx.new(|_| tab);
-            self.tabs.push(entity.clone());
-            self.active_idx = self.tabs.len() - 1;
-            self.mode = WorkspaceMode::Editor;
-            self.close_overlays(cx);
-            self.hex_page = 0;
-            self.md_bar_override = None;
-            self.sync_editor_settings(cx);
-            self.editor.update(cx, |ed, cx| {
-                ed.set_active_tab(entity, cx);
-                ed.focus(window, cx);
-            });
-            cx.notify();
-        }
+        let wal_path = wal_path_for(&self.session_path, id);
+        let tab = match TabState::new(id, format!("Untitled {id}"), wal_path.clone()) {
+            Ok(tab) => {
+                self.status_notice = None;
+                tab
+            }
+            Err(e) => {
+                self.status_notice = Some((
+                    format!("Journal unavailable ({e}); new tab opened in memory."),
+                    true,
+                ));
+                TabState::new_in_memory(id, format!("Untitled {id}"), wal_path)
+            }
+        };
+        let entity = cx.new(|_| tab);
+        self.tabs.push(entity.clone());
+        self.active_idx = self.tabs.len() - 1;
+        self.mode = WorkspaceMode::Editor;
+        self.close_overlays(cx);
+        self.hex_page = 0;
+        self.md_bar_override = None;
+        self.sync_editor_settings(cx);
+        self.editor.update(cx, |ed, cx| {
+            ed.set_active_tab(entity, cx);
+            ed.focus(window, cx);
+        });
+        cx.notify();
     }
 
     fn open_file_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -566,25 +589,31 @@ impl OpenPadPlusApp {
         }
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        if let Ok(tab) =
-            TabState::open_from_disk(id, path.clone(), wal_path_for(&self.session_path, id))
-        {
-            if self.settings.recent_files_enabled {
-                self.recent_files.push(&path, &self.session_path);
+        match TabState::open_from_disk(id, path.clone(), wal_path_for(&self.session_path, id)) {
+            Ok(tab) => {
+                if self.settings.recent_files_enabled {
+                    self.recent_files.push(&path, &self.session_path);
+                }
+                self.status_notice = None;
+                let entity = cx.new(|_| tab);
+                self.tabs.push(entity.clone());
+                self.active_idx = self.tabs.len() - 1;
+                self.mode = WorkspaceMode::Editor;
+                self.close_overlays(cx);
+                self.hex_page = 0;
+                self.md_bar_override = None;
+                self.sync_editor_settings(cx);
+                self.editor.update(cx, |ed, cx| {
+                    ed.set_active_tab(entity, cx);
+                    ed.focus(window, cx);
+                });
+                cx.notify();
             }
-            let entity = cx.new(|_| tab);
-            self.tabs.push(entity.clone());
-            self.active_idx = self.tabs.len() - 1;
-            self.mode = WorkspaceMode::Editor;
-            self.close_overlays(cx);
-            self.hex_page = 0;
-            self.md_bar_override = None;
-            self.sync_editor_settings(cx);
-            self.editor.update(cx, |ed, cx| {
-                ed.set_active_tab(entity, cx);
-                ed.focus(window, cx);
-            });
-            cx.notify();
+            Err(err) => {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+                self.status_notice = Some((format!("Could not open {name}: {err}"), true));
+                cx.notify();
+            }
         }
     }
 
@@ -600,19 +629,27 @@ impl OpenPadPlusApp {
             existing_path
         };
         if let Some(path) = target_path {
-            let mut saved_ok = false;
+            let mut save_res = Ok(());
             active.update(cx, |tab, cx| {
-                if tab.save_to(path.clone()).is_ok() {
-                    saved_ok = true;
+                save_res = tab.save_to(path.clone());
+                if save_res.is_ok() {
                     cx.notify();
                 }
             });
-            if saved_ok {
-                if self.settings.recent_files_enabled {
-                    self.recent_files.push(&path, &self.session_path);
+            match save_res {
+                Ok(()) => {
+                    if self.settings.recent_files_enabled {
+                        self.recent_files.push(&path, &self.session_path);
+                    }
+                    self.status_notice = None;
+                    self.editor.update(cx, |ed, cx| ed.refresh_caches(cx));
+                    cx.notify();
                 }
-                self.editor.update(cx, |ed, cx| ed.refresh_caches(cx));
-                cx.notify();
+                Err(err) => {
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+                    self.status_notice = Some((format!("Could not save {name}: {err}"), true));
+                    cx.notify();
+                }
             }
         }
     }
@@ -791,6 +828,17 @@ impl OpenPadPlusApp {
         if self.diff_cache_key == Some(key) {
             return;
         }
+        if oversized_saved {
+            self.diff_rows.clear();
+            self.diff_cache_key = Some(key);
+            return;
+        }
+        if left_len > MAX_DIFF_BYTES || right_len > MAX_DIFF_BYTES {
+            self.diff_rows.clear();
+            self.diff_label = "Buffer too large for Split Diff (>4 MB)".to_owned();
+            self.diff_cache_key = Some(key);
+            return;
+        }
         let new_text = active.document.as_string();
         let old_text = if use_saved || self.tabs.len() <= 1 {
             active.saved_snapshot.clone()
@@ -804,11 +852,8 @@ impl OpenPadPlusApp {
             .document
             .as_string()
         };
-        if oversized_saved || old_text == new_text {
+        if old_text == new_text {
             self.diff_rows.clear();
-        } else if old_text.len() > MAX_DIFF_BYTES || new_text.len() > MAX_DIFF_BYTES {
-            self.diff_rows.clear();
-            self.diff_label = "Buffer too large for Split Diff (>4 MB)".to_owned();
         } else {
             self.diff_rows = self
                 .diff_cache
@@ -822,6 +867,21 @@ impl OpenPadPlusApp {
         let active = self.tabs[self.active_idx].read(cx);
         let key = (active.id, active.document.version());
         if self.json_entries_key == Some(key) {
+            return;
+        }
+        let byte_len = active.document.text.len_bytes();
+        if byte_len == 0 {
+            self.json_entries.clear();
+            self.json_error = None;
+            self.json_empty = true;
+            self.json_entries_key = Some(key);
+            return;
+        }
+        if byte_len > MAX_JSON_BYTES {
+            self.json_entries.clear();
+            self.json_error = Some("JSON exceeds 16 MB safety limit".to_owned());
+            self.json_empty = false;
+            self.json_entries_key = Some(key);
             return;
         }
         let src = active.document.as_string();
@@ -1126,7 +1186,7 @@ impl OpenPadPlusApp {
             self.adjust_font_size(-1.0, cx);
             cx.stop_propagation();
         } else if key == "0" {
-            self.set_font_size(15.0, cx);
+            self.set_font_size(DEFAULT_FONT_SIZE, cx);
             cx.stop_propagation();
         } else if !mods.shift && key.eq_ignore_ascii_case("f") {
             self.toggle_find(false, window, cx);
@@ -1809,7 +1869,7 @@ impl OpenPadPlusApp {
                     cx.listener(|t, _, _, cx| {
                         cx.stop_propagation();
                         t.close_overlays(cx);
-                        t.set_font_size(15.0, cx);
+                        t.set_font_size(DEFAULT_FONT_SIZE, cx);
                     }),
                 ))
                 .child(div().h(px(1.)).my(px(3.)).bg(rgba(palette.hairline)))
@@ -2691,7 +2751,9 @@ impl OpenPadPlusApp {
                                     .text_color(rgba(palette.text_secondary))
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(|t, _, _, cx| t.set_font_size(15.0, cx)),
+                                        cx.listener(|t, _, _, cx| {
+                                            t.set_font_size(DEFAULT_FONT_SIZE, cx)
+                                        }),
                                     )
                                     .child("Reset 100%"),
                             ),
@@ -2914,11 +2976,11 @@ impl OpenPadPlusApp {
                             .py(px(5.))
                             .rounded(px(999.))
                             .cursor_pointer()
-                            .bg(rgba(0xF38BA822))
+                            .bg(rgba(palette.danger_bg))
                             .border_1()
-                            .border_color(rgba(0xF38BA855))
+                            .border_color(rgba(palette.danger_border))
                             .text_size(px(12.5))
-                            .text_color(rgba(palette.coral))
+                            .text_color(rgba(palette.danger))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|t, _, _, cx| {
@@ -2935,7 +2997,7 @@ impl OpenPadPlusApp {
                 div()
                     .text_size(px(12.5))
                     .text_color(rgba(palette.text_secondary))
-                    .child("v2.13.1 • Apache-2.0 • Open Source Pure Rust")
+                    .child("v2.13.2 • Apache-2.0 • Open Source Pure Rust")
                     .into_any_element(),
             ))
     }
@@ -2991,24 +3053,10 @@ impl OpenPadPlusApp {
                 .map(|(offset, row)| {
                     let (bg, fg, prefix) = match row.tag {
                         DiffTag::Equal => (rgba(0x00000000), rgba(palette.text_secondary), " "),
-                        DiffTag::Insert => (
-                            if palette.is_light {
-                                rgba(0x16A34A1F)
-                            } else {
-                                rgba(0xA6E3A11F)
-                            },
-                            rgba(palette.mint),
-                            "+",
-                        ),
-                        DiffTag::Delete => (
-                            if palette.is_light {
-                                rgba(0xDC26261F)
-                            } else {
-                                rgba(0xF38BA81F)
-                            },
-                            rgba(palette.coral),
-                            "-",
-                        ),
+                        DiffTag::Insert => (rgba(palette.diff_insert_bg), rgba(palette.mint), "+"),
+                        DiffTag::Delete => {
+                            (rgba(palette.diff_delete_bg), rgba(palette.danger), "-")
+                        }
                     };
                     div()
                         .w_full()
@@ -3126,10 +3174,10 @@ impl OpenPadPlusApp {
                 .m(px(16.))
                 .p(px(12.))
                 .rounded(px(8.))
-                .bg(rgba(0xF38BA81A))
+                .bg(rgba(palette.danger_bg))
                 .border_1()
-                .border_color(rgba(0xF38BA844))
-                .text_color(rgba(palette.coral))
+                .border_color(rgba(palette.danger_border))
+                .text_color(rgba(palette.danger))
                 .child(format!("JSON Parse Error: {e}"))
                 .into_any_element()
         } else if total == 0 {
@@ -3391,7 +3439,10 @@ impl Render for OpenPadPlusApp {
                             .rounded(px(5.))
                             .text_size(px(13.))
                             .text_color(rgba(palette.text_muted))
-                            .hover(|h| h.bg(rgba(0xF38BA833)).text_color(rgba(palette.coral)))
+                            .hover(|h| {
+                                h.bg(rgba(palette.danger_bg))
+                                    .text_color(rgba(palette.danger))
+                            })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |t, _, w, cx| {
@@ -3454,7 +3505,10 @@ impl Render for OpenPadPlusApp {
                                 .rounded(px(5.))
                                 .text_size(px(13.))
                                 .text_color(rgba(palette.text_muted))
-                                .hover(|h| h.bg(rgba(0xF38BA833)).text_color(rgba(palette.coral)))
+                                .hover(|h| {
+                                    h.bg(rgba(palette.danger_bg))
+                                        .text_color(rgba(palette.danger))
+                                })
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |t, _, _, cx| {
@@ -3482,50 +3536,65 @@ impl Render for OpenPadPlusApp {
                 self.find.case_sensitive,
             );
             if self.find_cache_key.as_ref() != Some(&key) {
-                let text = self.tabs[self.active_idx].read(cx).document.as_string();
-                match find_all_str(&text, &self.find.build_pattern()) {
-                    Ok(spans) => {
-                        let tab = self.tabs[self.active_idx].read(cx);
-                        let previews = spans
-                            .iter()
-                            .map(|&(start, _)| {
-                                let line_idx = tab
-                                    .document
-                                    .text
-                                    .byte_to_line(start.min(tab.document.text.len_bytes()));
-                                let line = tab.line_display_text(line_idx);
-                                let trimmed = line.trim();
-                                let snippet = if trimmed.len() > 200 {
-                                    format!("{}…", &trimmed[..clamp_utf8(trimmed, 200)])
-                                } else {
-                                    trimmed.to_owned()
-                                };
-                                (line_idx + 1, start, snippet)
-                            })
-                            .collect();
-                        self.find_cached_info = format!(
-                            "{} match{}",
-                            spans.len(),
-                            if spans.len() == 1 { "" } else { "es" }
-                        );
-                        self.find.matches = spans;
-                        self.find.match_previews = previews;
-                        self.find.active_match_idx = self
-                            .find
-                            .active_match_idx
-                            .filter(|&i| i < self.find.matches.len());
-                        sync_highlights =
-                            Some((self.find.matches.clone(), self.find.active_match_idx));
+                if self.tabs[self.active_idx]
+                    .read(cx)
+                    .document
+                    .text
+                    .len_bytes()
+                    > MAX_FIND_FILE_BYTES
+                {
+                    self.find_cached_info = "File too large for live Find (>16 MB)".to_owned();
+                    self.find.matches.clear();
+                    self.find.match_previews.clear();
+                    self.find.active_match_idx = None;
+                    sync_highlights = Some((Vec::new(), None));
+                    self.find_cache_key = Some(key);
+                } else {
+                    let text = self.tabs[self.active_idx].read(cx).document.as_string();
+                    match find_all_str(&text, &self.find.build_pattern()) {
+                        Ok(spans) => {
+                            let tab = self.tabs[self.active_idx].read(cx);
+                            let previews = spans
+                                .iter()
+                                .map(|&(start, _)| {
+                                    let line_idx = tab
+                                        .document
+                                        .text
+                                        .byte_to_line(start.min(tab.document.text.len_bytes()));
+                                    let (line, _) = tab.line_display_prefix(line_idx, 512);
+                                    let trimmed = line.trim();
+                                    let snippet = if trimmed.len() > 200 {
+                                        format!("{}…", &trimmed[..clamp_utf8(trimmed, 200)])
+                                    } else {
+                                        trimmed.to_owned()
+                                    };
+                                    (line_idx + 1, start, snippet)
+                                })
+                                .collect();
+                            self.find_cached_info = format!(
+                                "{} match{}",
+                                spans.len(),
+                                if spans.len() == 1 { "" } else { "es" }
+                            );
+                            self.find.matches = spans;
+                            self.find.match_previews = previews;
+                            self.find.active_match_idx = self
+                                .find
+                                .active_match_idx
+                                .filter(|&i| i < self.find.matches.len());
+                            sync_highlights =
+                                Some((self.find.matches.clone(), self.find.active_match_idx));
+                        }
+                        Err(_) => {
+                            self.find_cached_info = "Invalid regex".to_owned();
+                            self.find.matches.clear();
+                            self.find.match_previews.clear();
+                            self.find.active_match_idx = None;
+                            sync_highlights = Some((Vec::new(), None));
+                        }
                     }
-                    Err(_) => {
-                        self.find_cached_info = "Invalid regex".to_owned();
-                        self.find.matches.clear();
-                        self.find.match_previews.clear();
-                        self.find.active_match_idx = None;
-                        sync_highlights = Some((Vec::new(), None));
-                    }
+                    self.find_cache_key = Some(key);
                 }
-                self.find_cache_key = Some(key);
             }
             if !self.find.last_status.is_empty() {
                 self.find.last_status.clone()
@@ -3643,7 +3712,7 @@ impl Render for OpenPadPlusApp {
             .size_full()
             .flex()
             .flex_row()
-            .font_family("Segoe UI")
+            .font_family(UI_FONT)
             .bg(rgba(palette.canvas))
             .text_color(rgba(palette.text_primary))
             .on_key_down(cx.listener(Self::handle_root_key_down))
@@ -3756,7 +3825,7 @@ impl Render for OpenPadPlusApp {
                                                 .border_color(if find_field == FindField::Query && find_is_focused { rgba(palette.accent) } else { rgba(palette.hairline) })
                                                 .text_size(px(12.5))
                                                 .on_mouse_down(MouseButton::Left, cx.listener(|t, _, w, cx| { t.find.active_field = Some(FindField::Query); w.focus(&t.find_focus, cx); cx.notify(); }))
-                                                .child(render_input_with_caret(find_query, find_qcur, "Find...", find_field == FindField::Query && find_is_focused, palette, "Segoe UI".into())),
+                                                .child(render_input_with_caret(find_query, find_qcur, "Find...", find_field == FindField::Query && find_is_focused, palette, UI_FONT.into())),
                                         )
                                         .when(find_show_replace, |bar| {
                                             bar.child(
@@ -3764,7 +3833,7 @@ impl Render for OpenPadPlusApp {
                                                     .border_color(if find_field == FindField::Replace && find_is_focused { rgba(palette.accent) } else { rgba(palette.hairline) })
                                                     .text_size(px(12.5))
                                                     .on_mouse_down(MouseButton::Left, cx.listener(|t, _, w, cx| { t.find.active_field = Some(FindField::Replace); w.focus(&t.find_focus, cx); cx.notify(); }))
-                                                    .child(render_input_with_caret(find_repl, find_rcur, "Replace with...", find_field == FindField::Replace && find_is_focused, palette, "Segoe UI".into())),
+                                                    .child(render_input_with_caret(find_repl, find_rcur, "Replace with...", find_field == FindField::Replace && find_is_focused, palette, UI_FONT.into())),
                                             )
                                         })
                                         .child(
@@ -3801,7 +3870,7 @@ impl Render for OpenPadPlusApp {
                                         })
                                         .child(
                                             div().id("find-close").min_w(px(22.)).h(px(22.)).flex().items_center().justify_center().rounded(px(5.)).cursor_pointer().text_size(px(14.)).text_color(rgba(palette.text_secondary))
-                                                .hover(|h| h.bg(rgba(0xF38BA833)).text_color(rgba(palette.coral)))
+                                                .hover(|h| h.bg(rgba(palette.danger_bg)).text_color(rgba(palette.danger)))
                                                 .on_mouse_down(MouseButton::Left, cx.listener(|t, _, w, cx| t.close_find(w, cx)))
                                                 .child("×"),
                                         ),
@@ -3816,7 +3885,7 @@ impl Render for OpenPadPlusApp {
                                                 .border_color(if goto_is_focused { rgba(palette.accent) } else { rgba(palette.hairline) })
                                                 .text_size(px(12.5))
                                                 .on_mouse_down(MouseButton::Left, cx.listener(|t, _, w, cx| { w.focus(&t.goto_focus, cx); cx.notify(); }))
-                                                .child(render_input_with_caret(goto_input, goto_cursor, "Line #", goto_is_focused, palette, "Segoe UI".into())),
+                                                .child(render_input_with_caret(goto_input, goto_cursor, "Line #", goto_is_focused, palette, UI_FONT.into())),
                                         )
                                         .child(
                                             div().id("goto-go").px(px(10.)).py(px(4.)).rounded(px(999.)).cursor_pointer().bg(rgba((palette.accent & 0xFFFF_FF00) | 0x26)).border_1().border_color(rgba((palette.accent & 0xFFFF_FF00) | 0x66)).text_size(px(11.5)).text_color(rgba(palette.accent))
@@ -3826,7 +3895,7 @@ impl Render for OpenPadPlusApp {
                                         .child(div().flex_1())
                                         .child(
                                             div().id("goto-close").min_w(px(22.)).h(px(22.)).flex().items_center().justify_center().rounded(px(5.)).cursor_pointer().text_size(px(14.)).text_color(rgba(palette.text_secondary))
-                                                .hover(|h| h.bg(rgba(0xF38BA833)).text_color(rgba(palette.coral)))
+                                                .hover(|h| h.bg(rgba(palette.danger_bg)).text_color(rgba(palette.danger)))
                                                 .on_mouse_down(MouseButton::Left, cx.listener(|t, _, w, cx| t.close_goto(w, cx)))
                                                 .child("×"),
                                         ),
@@ -3854,6 +3923,70 @@ impl Render for OpenPadPlusApp {
                             )
                             .when_some(menu_overlay, |col, overlay| col.child(overlay)),
                     )
+                    .when_some(self.status_notice.clone(), |col, (msg, is_err)| {
+                        col.child(
+                            div()
+                                .id("status-notice")
+                                .w_full()
+                                .px(px(14.))
+                                .py(px(6.))
+                                .bg(if is_err {
+                                    rgba(palette.danger_bg)
+                                } else {
+                                    rgba(palette.surface)
+                                })
+                                .border_t_1()
+                                .border_color(if is_err {
+                                    rgba(palette.danger_border)
+                                } else {
+                                    rgba(palette.hairline)
+                                })
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .text_size(px(12.))
+                                        .text_color(if is_err {
+                                            rgba(palette.danger)
+                                        } else {
+                                            rgba(palette.text_primary)
+                                        })
+                                        .child(msg),
+                                )
+                                .child(
+                                    div()
+                                        .id("dismiss-notice")
+                                        .min_w(px(20.))
+                                        .h(px(20.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(5.))
+                                        .cursor_pointer()
+                                        .text_size(px(13.))
+                                        .text_color(rgba(palette.text_secondary))
+                                        .hover(|h| {
+                                            h.bg(rgba(palette.surface_hover))
+                                                .text_color(rgba(palette.text_primary))
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|t, _, _, cx| {
+                                                cx.stop_propagation();
+                                                t.status_notice = None;
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("×"),
+                                ),
+                        )
+                    })
                     .child(status_bar),
             )
             .when(palette_open, |root| {
@@ -3873,13 +4006,13 @@ impl Render for OpenPadPlusApp {
                                         )
                                         .child(
                                             div().id("palette-close").min_w(px(22.)).h(px(22.)).flex().items_center().justify_center().rounded(px(5.)).cursor_pointer().text_size(px(14.)).text_color(rgba(palette.text_secondary))
-                                                .hover(|h| h.bg(rgba(0xF38BA833)).text_color(rgba(palette.coral)))
+                                                .hover(|h| h.bg(rgba(palette.danger_bg)).text_color(rgba(palette.danger)))
                                                 .on_mouse_down(MouseButton::Left, cx.listener(|t, _, w, cx| { cx.stop_propagation(); t.close_palette(w, cx); }))
                                                 .child("×"),
                                         ),
                                 )
                                 .when_some(palette_error, |box_el, err| {
-                                    box_el.child(div().px(px(16.)).py(px(8.)).bg(rgba(0xF38BA822)).text_size(px(11.5)).text_color(rgba(palette.coral)).child(err))
+                                    box_el.child(div().px(px(16.)).py(px(8.)).bg(rgba(palette.danger_bg)).text_size(px(11.5)).text_color(rgba(palette.danger)).child(err))
                                 })
                                 .child(
                                     div().p(px(6.)).flex().flex_col().gap(px(2.))

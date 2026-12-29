@@ -1,5 +1,5 @@
 use crate::crc32;
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -18,6 +18,34 @@ pub struct WalJournal {
     path: PathBuf,
     writer: BufWriter<File>,
     scratch: Vec<u8>,
+    written_bytes: u64,
+}
+
+fn ensure_wal_not_symlink(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "WAL path must be a regular non-symlink file",
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn encoded_frame_len(op: &EditOp) -> Option<usize> {
+    let payload_len = match op {
+        EditOp::Insert { text, .. } => 13usize.checked_add(text.len())?,
+        EditOp::Delete { .. } => 17usize,
+    };
+    if payload_len > MAX_WAL_FRAME_BYTES {
+        return None;
+    }
+    payload_len.checked_add(8)
 }
 
 fn read_u32_le(slice: &[u8], offset: usize) -> Option<u32> {
@@ -33,12 +61,27 @@ fn read_u64_le(slice: &[u8], offset: usize) -> Option<u64> {
 impl WalJournal {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
+        ensure_wal_not_symlink(&path)?;
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "WAL path is not a regular file",
+            ));
+        }
         Ok(Self {
             path,
             writer: BufWriter::new(file),
             scratch: Vec::with_capacity(64),
+            written_bytes: meta.len(),
         })
+    }
+
+    pub fn can_append(&self, extra_frame_bytes: usize) -> bool {
+        self.written_bytes
+            .checked_add(extra_frame_bytes as u64)
+            .is_some_and(|total| total <= MAX_WAL_FILE_BYTES)
     }
 
     pub fn append(&mut self, op: &EditOp) -> io::Result<()> {
@@ -75,11 +118,21 @@ impl WalJournal {
         self.scratch[..4].copy_from_slice(&payload_len.to_le_bytes());
         let crc = crc32::checksum(&self.scratch[4..]);
         self.scratch.extend_from_slice(&crc.to_le_bytes());
+        if !self.can_append(self.scratch.len()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WAL journal reached maximum size limit; save the file to reset it",
+            ));
+        }
         self.writer.write_all(&self.scratch)?;
-        self.writer.flush()
+        self.writer.flush()?;
+        self.written_bytes = self.written_bytes.saturating_add(self.scratch.len() as u64);
+        Ok(())
     }
 
     pub fn replay(path: impl AsRef<Path>) -> io::Result<Vec<EditOp>> {
+        let path = path.as_ref();
+        ensure_wal_not_symlink(path)?;
         let file = match File::open(path) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -179,12 +232,20 @@ impl WalJournal {
     }
 
     pub fn reset(&mut self) -> io::Result<()> {
+        ensure_wal_not_symlink(&self.path)?;
         let file = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
             .open(&self.path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "WAL path is not a regular file",
+            ));
+        }
         self.writer = BufWriter::new(file);
+        self.written_bytes = 0;
         Ok(())
     }
 }
@@ -265,6 +326,33 @@ mod tests {
         let doc = crate::document::Document::recover("safe", &p_oob)?;
         assert_eq!(doc.as_string(), "safe");
         let _ = std::fs::remove_file(p_oob);
+        Ok(())
+    }
+
+    #[test]
+    fn wal_rejects_directory_and_enforces_size_budget() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "openpad-plus-wal-dir_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir)?;
+        assert!(WalJournal::open(&dir).is_err());
+        assert!(WalJournal::replay(&dir).is_err());
+
+        let wal_file = dir.join("budget.wal");
+        let mut wal = WalJournal::open(&wal_file)?;
+        assert!(!wal.can_append((MAX_WAL_FILE_BYTES as usize).saturating_add(1)));
+        wal.append(&EditOp::Insert {
+            byte_idx: 0,
+            text: "hi".to_owned(),
+        })?;
+        assert!(wal.written_bytes > 0);
+        wal.reset()?;
+        assert_eq!(wal.written_bytes, 0);
+
+        let _ = std::fs::remove_dir_all(dir);
         Ok(())
     }
 }

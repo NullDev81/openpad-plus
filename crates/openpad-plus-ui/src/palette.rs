@@ -63,6 +63,13 @@ impl PaletteCommand {
     }
 
     pub fn execute(self, tab: &mut TabState) -> Result<(), String> {
+        if matches!(
+            self,
+            PaletteCommand::FormatJson | PaletteCommand::MinifyJson
+        ) && tab.document.text.len_bytes() > json_engine::MAX_JSON_BYTES
+        {
+            return Err("Invalid JSON: exceeds 16 MB safety limit".to_owned());
+        }
         let src = tab.document.as_string();
         let out = match self {
             PaletteCommand::FormatJson => {

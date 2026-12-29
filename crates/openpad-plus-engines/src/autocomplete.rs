@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 const MAX_VOCAB_SIZE: usize = 20_000;
+const MAX_NGRAM_FOLLOWERS: usize = 128;
 const MAX_INDEX_BYTES: usize = 512 * 1024;
 const MAX_WORD_BYTES: usize = 128;
 
@@ -93,19 +94,29 @@ impl AutocompleteEngine {
 
         if let Some(prev) = prev_word
             && !prev.is_empty()
+            && prev.len() <= MAX_WORD_BYTES
         {
             let prev_lc = prev.to_ascii_lowercase();
-            let next_map = self.bigrams.entry(prev_lc.clone()).or_default();
-            let c = next_map.entry(word.to_owned()).or_insert(0);
-            *c = c.saturating_add(1);
+            if self.bigrams.contains_key(&prev_lc) || self.bigrams.len() < MAX_VOCAB_SIZE {
+                let next_map = self.bigrams.entry(prev_lc.clone()).or_default();
+                if next_map.contains_key(word) || next_map.len() < MAX_NGRAM_FOLLOWERS {
+                    let c = next_map.entry(word.to_owned()).or_insert(0);
+                    *c = c.saturating_add(1);
+                }
+            }
 
             if let Some(pp) = prev_prev_word
                 && !pp.is_empty()
+                && pp.len() <= MAX_WORD_BYTES
             {
                 let key = (pp.to_ascii_lowercase(), prev_lc);
-                let tri_map = self.trigrams.entry(key).or_default();
-                let tc = tri_map.entry(word.to_owned()).or_insert(0);
-                *tc = tc.saturating_add(1);
+                if self.trigrams.contains_key(&key) || self.trigrams.len() < MAX_VOCAB_SIZE {
+                    let tri_map = self.trigrams.entry(key).or_default();
+                    if tri_map.contains_key(word) || tri_map.len() < MAX_NGRAM_FOLLOWERS {
+                        let tc = tri_map.entry(word.to_owned()).or_insert(0);
+                        *tc = tc.saturating_add(1);
+                    }
+                }
             }
         }
     }
@@ -326,5 +337,26 @@ mod tests {
             engine.record_word(&word, None, None);
         }
         assert!(engine.vocab_len() <= MAX_VOCAB_SIZE);
+    }
+
+    #[test]
+    fn bounds_ngram_follower_maps() {
+        let mut engine = AutocompleteEngine::new();
+        for i in 0..300 {
+            let w = format!("follow_{i}");
+            engine.record_word(&w, Some("lead"), Some("pre"));
+        }
+        assert!(
+            engine
+                .bigrams
+                .get("lead")
+                .is_some_and(|m| m.len() <= MAX_NGRAM_FOLLOWERS)
+        );
+        assert!(
+            engine
+                .trigrams
+                .get(&("pre".to_owned(), "lead".to_owned()))
+                .is_some_and(|m| m.len() <= MAX_NGRAM_FOLLOWERS)
+        );
     }
 }

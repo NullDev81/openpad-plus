@@ -682,7 +682,7 @@ fn highlight_rule_based(text: &str, lang: SyntaxLang, out: &mut Vec<(Range<usize
             _ => {}
         }
 
-        offset += raw_line.len() + 1;
+        offset = offset.saturating_add(raw_line.len()).saturating_add(1);
     }
 
     finalize_spans(raw, text, out);
@@ -737,16 +737,26 @@ fn scan_quotes_and_numbers(slice: &str, base: usize, out: &mut Vec<(Range<usize>
     }
 }
 
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
 fn scan_xml_line(line: &str, base: usize, out: &mut Vec<(Range<usize>, TokenKind)>) {
     let bytes = line.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i..].starts_with(b"<!--") {
-            let end = line[i..].find("-->").map_or(bytes.len(), |p| i + p + 3);
+            let end = find_bytes(&bytes[i..], b"-->").map_or(bytes.len(), |p| i + p + 3);
             out.push((base + i..base + end, TokenKind::Comment));
             i = end;
         } else if bytes[i] == b'<' {
-            let end = line[i..].find('>').map_or(bytes.len(), |p| i + p + 1);
+            let end = bytes[i..]
+                .iter()
+                .position(|&b| b == b'>')
+                .map_or(bytes.len(), |p| i + p + 1);
             out.push((base + i..base + end, TokenKind::Tag));
             i = end;
         } else {
@@ -986,5 +996,16 @@ mod tests {
 
         let updated = h.highlight_cached(2, SyntaxLang::Plain, "hello").to_vec();
         assert_eq!(updated, vec![(0..5, TokenKind::Plain)]);
+    }
+
+    #[test]
+    fn xml_highlighter_handles_multibyte_utf8() {
+        let xml = "café 🦀 <note attr=\"naïve\">中文<!-- résumé --></note>";
+        let spans = highlight(xml, SyntaxLang::Xml);
+        assert!(spans.iter().any(|(_, k)| *k == TokenKind::Tag));
+        assert!(spans.iter().any(|(_, k)| *k == TokenKind::Comment));
+        for (r, _) in spans {
+            assert!(xml.is_char_boundary(r.start) && xml.is_char_boundary(r.end));
+        }
     }
 }

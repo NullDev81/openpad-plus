@@ -25,7 +25,7 @@ OpenPad+ uses memory-mapped I/O (`memmap2`) and viewport virtualization to stay 
 
 - **Syntax highlighting:** Active up to `512 KB` per file; larger files automatically fall back to plain-text rendering.
 - **File & inspection caps:** Bounded file reads (`128 MB`), `Split Diff` (`4 MB`), `JSON Tree` (`16 MB`, max depth `64`, `10,000` entries), and regex backtracking limits to prevent UI hangs.
-- **Platform note:** `v2.13.1` targets **Windows x64** as its primary platform and uses `gpui` hardware GPU acceleration (older VMs or headless RDP sessions without GPU drivers may behave differently).
+- **Platform note:** `v2.13.2` targets **Windows x64** as its primary platform and uses `gpui` hardware GPU acceleration (older VMs or headless RDP sessions without GPU drivers may behave differently).
 
 ## Install
 
@@ -38,7 +38,7 @@ openpad-plus
 
 ### Pre-Built Windows Binary
 
-Download `openpad-plus-v2.13.1-windows-x64.zip` from [GitHub Releases](https://github.com/NullDev81/openpad-plus/releases), extract it, and run `openpad-plus.exe`.
+Download `openpad-plus-v2.13.2-windows-x64.zip` from [GitHub Releases](https://github.com/NullDev81/openpad-plus/releases), extract it, and run `openpad-plus.exe`.
 
 ### Build from Source
 

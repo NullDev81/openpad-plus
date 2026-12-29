@@ -16,7 +16,7 @@ pub fn format_hex_page(bytes: &[u8], page: usize, rows_per_page: usize) -> Vec<H
     if start >= bytes.len() {
         return Vec::new();
     }
-    let end = (start + page_bytes).min(bytes.len());
+    let end = start.saturating_add(page_bytes).min(bytes.len());
     format_hex_rows(&bytes[start..end], start)
 }
 
@@ -107,5 +107,14 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(lines[0].starts_with("00000020 | 52 75 73 74"));
         assert!(lines[0].contains("| Rust"));
+    }
+
+    #[test]
+    fn handles_extreme_offsets_and_empty_inputs() {
+        let lines = format_hex_slice(usize::MAX, b"AB");
+        assert_eq!(lines.len(), 1);
+        assert!(format_hex_page(b"", 0, 10).is_empty());
+        assert!(format_hex_page(b"abc", 0, 0).is_empty());
+        assert_eq!(total_hex_pages(0, 0), 1);
     }
 }

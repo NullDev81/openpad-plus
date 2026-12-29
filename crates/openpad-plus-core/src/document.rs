@@ -1,5 +1,5 @@
 use crate::undo::UndoTree;
-use crate::wal::{EditOp, WalJournal};
+use crate::wal::{EditOp, WalJournal, encoded_frame_len};
 use ropey::Rope;
 use std::io;
 use std::path::Path;
@@ -15,7 +15,7 @@ enum LastEditKind {
 
 pub struct Document {
     pub text: Rope,
-    wal: WalJournal,
+    wal: Option<WalJournal>,
     undo_tree: UndoTree,
     version: u64,
     last_edit: Option<(LastEditKind, Instant)>,
@@ -32,11 +32,26 @@ impl Document {
         let wal = WalJournal::open(wal_path)?;
         Ok(Self {
             text,
-            wal,
+            wal: Some(wal),
             undo_tree: UndoTree::new(),
             version,
             last_edit: None,
         })
+    }
+
+    /// Creates an in-memory document with no WAL file (used when storage is read-only).
+    pub fn in_memory(base: &str) -> Self {
+        Self {
+            text: Rope::from_str(base),
+            wal: None,
+            undo_tree: UndoTree::new(),
+            version: 1,
+            last_edit: None,
+        }
+    }
+
+    pub fn has_wal(&self) -> bool {
+        self.wal.is_some()
     }
 
     pub fn version(&self) -> u64 {
@@ -75,8 +90,10 @@ impl Document {
             byte_idx,
             len: s.len(),
         };
+        if let Some(wal) = &mut self.wal {
+            wal.append(&op)?;
+        }
         Self::apply_raw(&mut self.text, &op);
-        self.wal.append(&op)?;
 
         if can_coalesce && self.undo_tree.try_coalesce_insert(byte_idx, s) {
             self.last_edit = Some((LastEditKind::Insert, now));
@@ -121,8 +138,10 @@ impl Document {
             byte_idx,
             text: removed.clone(),
         };
+        if let Some(wal) = &mut self.wal {
+            wal.append(&op)?;
+        }
         Self::apply_raw(&mut self.text, &op);
-        self.wal.append(&op)?;
 
         if can_coalesce && self.undo_tree.try_coalesce_delete(byte_idx, len, &removed) {
             self.last_edit = Some((LastEditKind::Delete, now));
@@ -167,33 +186,60 @@ impl Document {
         if del_len == 0 && insert_text.is_empty() {
             return Ok(());
         }
-        if !insert_text.is_empty() {
-            inverse.push(EditOp::Delete {
-                byte_idx,
-                len: insert_text.len(),
-            });
+        let del_op = (del_len > 0).then_some(EditOp::Delete {
+            byte_idx,
+            len: del_len,
+        });
+        let ins_op = (!insert_text.is_empty()).then(|| EditOp::Insert {
+            byte_idx,
+            text: insert_text.to_owned(),
+        });
+
+        if let Some(wal) = &mut self.wal {
+            let mut total_bytes = 0usize;
+            for op in del_op.iter().chain(ins_op.iter()) {
+                let len = encoded_frame_len(op).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "WAL edit payload exceeds maximum frame size",
+                    )
+                })?;
+                total_bytes = total_bytes.checked_add(len).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "WAL frame size overflow")
+                })?;
+            }
+            if !wal.can_append(total_bytes) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "WAL journal reached maximum size limit; save the file to reset it",
+                ));
+            }
+            if let Some(op) = &del_op {
+                wal.append(op)?;
+            }
+            if let Some(op) = &ins_op {
+                wal.append(op)?;
+            }
         }
-        if del_len > 0 {
-            let del_op = EditOp::Delete {
-                byte_idx,
-                len: del_len,
-            };
-            Self::apply_raw(&mut self.text, &del_op);
-            self.wal.append(&del_op)?;
-            forward.push(del_op);
+
+        if let Some(op) = del_op {
+            Self::apply_raw(&mut self.text, &op);
+            forward.push(op);
             inverse.push(EditOp::Insert {
                 byte_idx,
                 text: removed,
             });
         }
-        if !insert_text.is_empty() {
-            let ins_op = EditOp::Insert {
-                byte_idx,
-                text: insert_text.to_owned(),
-            };
-            Self::apply_raw(&mut self.text, &ins_op);
-            self.wal.append(&ins_op)?;
-            forward.push(ins_op);
+        if let Some(op) = ins_op {
+            inverse.insert(
+                0,
+                EditOp::Delete {
+                    byte_idx,
+                    len: insert_text.len(),
+                },
+            );
+            Self::apply_raw(&mut self.text, &op);
+            forward.push(op);
         }
 
         self.undo_tree.record_batch(forward, inverse);
@@ -208,11 +254,43 @@ impl Document {
         self.replace_range(0, len, new_text)
     }
 
+    fn apply_ops_with_wal(&mut self, ops: &[EditOp]) -> io::Result<()> {
+        if let Some(wal) = &self.wal {
+            let mut total = 0usize;
+            for op in ops {
+                let len = encoded_frame_len(op).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "WAL edit payload exceeds maximum frame size",
+                    )
+                })?;
+                total = total.checked_add(len).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "WAL frame size overflow")
+                })?;
+            }
+            if !wal.can_append(total) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "WAL journal reached maximum size limit; save the file to reset it",
+                ));
+            }
+        }
+        if let Some(wal) = &mut self.wal {
+            for op in ops {
+                wal.append(op)?;
+            }
+        }
+        for op in ops {
+            Self::apply_raw(&mut self.text, op);
+        }
+        Ok(())
+    }
+
     pub fn undo(&mut self) -> io::Result<bool> {
         if let Some(ops) = self.undo_tree.undo_ops() {
-            for op in &ops {
-                Self::apply_raw(&mut self.text, op);
-                self.wal.append(op)?;
+            if let Err(err) = self.apply_ops_with_wal(&ops) {
+                let _ = self.undo_tree.redo_ops();
+                return Err(err);
             }
             self.last_edit = None;
             self.version = self.version.wrapping_add(1);
@@ -223,9 +301,9 @@ impl Document {
 
     pub fn redo(&mut self) -> io::Result<bool> {
         if let Some(ops) = self.undo_tree.redo_ops() {
-            for op in &ops {
-                Self::apply_raw(&mut self.text, op);
-                self.wal.append(op)?;
+            if let Err(err) = self.apply_ops_with_wal(&ops) {
+                let _ = self.undo_tree.undo_ops();
+                return Err(err);
             }
             self.last_edit = None;
             self.version = self.version.wrapping_add(1);
@@ -236,9 +314,9 @@ impl Document {
 
     pub fn redo_branch(&mut self, branch_idx: usize) -> io::Result<bool> {
         if let Some(ops) = self.undo_tree.redo_branch_ops(branch_idx) {
-            for op in &ops {
-                Self::apply_raw(&mut self.text, op);
-                self.wal.append(op)?;
+            if let Err(err) = self.apply_ops_with_wal(&ops) {
+                let _ = self.undo_tree.undo_ops();
+                return Err(err);
             }
             self.last_edit = None;
             self.version = self.version.wrapping_add(1);
@@ -260,7 +338,11 @@ impl Document {
     }
 
     pub fn checkpoint_saved(&mut self) -> io::Result<()> {
-        self.wal.reset()
+        if let Some(wal) = &mut self.wal {
+            wal.reset()
+        } else {
+            Ok(())
+        }
     }
 
     fn is_char_boundary(rope: &Rope, byte_idx: usize) -> bool {
@@ -451,6 +533,22 @@ mod tests {
         assert_eq!(doc.as_string(), "aé🚀b");
 
         let _ = std::fs::remove_file(wal_path);
+        Ok(())
+    }
+
+    #[test]
+    fn in_memory_document_edits_and_undoes_without_wal() -> io::Result<()> {
+        let mut doc = Document::in_memory("start");
+        assert!(!doc.has_wal());
+        doc.insert(5, " ok")?;
+        assert_eq!(doc.as_string(), "start ok");
+        doc.replace_range(0, 5, "end")?;
+        assert_eq!(doc.as_string(), "end ok");
+        assert!(doc.undo()?);
+        assert_eq!(doc.as_string(), "start ok");
+        assert!(doc.redo()?);
+        assert_eq!(doc.as_string(), "end ok");
+        doc.checkpoint_saved()?;
         Ok(())
     }
 }

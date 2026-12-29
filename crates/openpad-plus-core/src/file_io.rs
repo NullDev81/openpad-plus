@@ -3,7 +3,7 @@ use crate::search::build_safe_regex;
 use memmap2::Mmap;
 use rayon::prelude::*;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -48,6 +48,22 @@ pub fn is_windows_reserved_name(file_name: &str) -> bool {
     )
 }
 
+fn ensure_not_symlink(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to follow symlink path",
+                ));
+            }
+            Ok(Some(meta))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 fn validate_file_name(path: &Path) -> io::Result<&str> {
     if path.as_os_str().is_empty() || path.is_dir() {
         return Err(io::Error::new(
@@ -58,8 +74,15 @@ fn validate_file_name(path: &Path) -> io::Result<&str> {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
-        .filter(|s| !s.is_empty() && !s.contains(['/', '\\', '\0']))
+        .filter(|s| !s.is_empty() && *s != "." && *s != ".." && !s.contains(['/', '\\', '\0']))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid file name"))?;
+    #[cfg(target_os = "windows")]
+    if name.contains(':') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "file name cannot contain alternate data stream separator ':'",
+        ));
+    }
     if name.ends_with('.') || name.ends_with(' ') || is_windows_reserved_name(name) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -74,19 +97,32 @@ pub fn read_file_bytes(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
     let path = path.as_ref();
     #[cfg(target_os = "windows")]
     if let Some(name) = path.file_name().and_then(|n| n.to_str())
-        && is_windows_reserved_name(name)
+        && (is_windows_reserved_name(name) || name.contains(':'))
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "cannot read Windows reserved device name",
+            "cannot read Windows reserved device name or alternate data stream",
         ));
     }
-    let meta = fs::metadata(path)?;
+    let link_meta = ensure_not_symlink(path)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "file does not exist"))?;
+    if !link_meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+    let canon = fs::canonicalize(path)?;
+    let file = File::open(&canon)?;
+    let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "path is not a regular file",
         ));
+    }
+    if meta.len() == 0 {
+        return Ok(Vec::new());
     }
     if meta.len() > MAX_READ_FILE_BYTES {
         return Err(io::Error::new(
@@ -95,8 +131,8 @@ pub fn read_file_bytes(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
         ));
     }
     if meta.len() > MMAP_THRESHOLD_BYTES {
-        let file = File::open(path)?;
-        // Read-only snapshot copied immediately into owned bytes.
+        // SAFETY: `file` is opened read-only on a verified non-empty regular file and the
+        // mapping is immediately copied into an owned `Vec<u8>` before being dropped.
         let mmap = unsafe { Mmap::map(&file)? };
         if mmap.len() as u64 > MAX_READ_FILE_BYTES {
             return Err(io::Error::new(
@@ -106,7 +142,15 @@ pub fn read_file_bytes(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
         }
         Ok(mmap.to_vec())
     } else {
-        fs::read(path)
+        let mut buf = Vec::with_capacity(meta.len() as usize);
+        file.take(MAX_READ_FILE_BYTES + 1).read_to_end(&mut buf)?;
+        if buf.len() as u64 > MAX_READ_FILE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "file grew beyond 128 MB safety limit during read",
+            ));
+        }
+        Ok(buf)
     }
 }
 
@@ -140,13 +184,31 @@ fn create_unique_temp_file(parent: &Path, base_name: &str) -> io::Result<(PathBu
 pub fn write_bytes_atomic(path: impl AsRef<Path>, bytes: &[u8]) -> io::Result<()> {
     let path = path.as_ref();
     let file_name = validate_file_name(path)?;
+    if let Some(existing) = ensure_not_symlink(path)?
+        && !existing.is_file()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "destination path is not a regular file",
+        ));
+    }
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
     fs::create_dir_all(parent)?;
+    let canon_parent = fs::canonicalize(parent)?;
+    let target_path = canon_parent.join(file_name);
+    if let Some(existing) = ensure_not_symlink(&target_path)?
+        && !existing.is_file()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "destination path is not a regular file",
+        ));
+    }
 
-    let (tmp_path, mut file) = create_unique_temp_file(parent, file_name)?;
+    let (tmp_path, mut file) = create_unique_temp_file(&canon_parent, file_name)?;
     let write_res = (|| -> io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
@@ -158,8 +220,8 @@ pub fn write_bytes_atomic(path: impl AsRef<Path>, bytes: &[u8]) -> io::Result<()
         return Err(err);
     }
 
-    // Never unlink `path` before rename so the original stays intact on failure.
-    if let Err(err) = fs::rename(&tmp_path, path) {
+    // Never unlink `target_path` before rename so the original stays intact on failure.
+    if let Err(err) = fs::rename(&tmp_path, &target_path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
@@ -331,5 +393,40 @@ mod tests {
         assert!(hits[0].2.contains("needle_one"));
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn read_empty_file_and_reject_ads_and_symlinks() -> io::Result<()> {
+        let dir = temp_dir_path("edge_io");
+        let empty = dir.join("empty.txt");
+        fs::write(&empty, b"")?;
+        assert!(read_file_bytes(&empty)?.is_empty());
+
+        let wal = dir.join("t.wal");
+        let mut doc = Document::recover("x", &wal)?;
+        assert!(save_file_atomic(dir.join(".."), &mut doc).is_err());
+
+        #[cfg(target_os = "windows")]
+        {
+            assert!(read_file_bytes(dir.join("note.txt:stream")).is_err());
+            assert!(save_file_atomic(dir.join("note.txt:stream"), &mut doc).is_err());
+        }
+
+        // Verify symlink rejection when the OS permits symlink creation.
+        let target = dir.join("target.txt");
+        fs::write(&target, b"secret")?;
+        let link = dir.join("link.txt");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&target, &link).is_ok();
+        if linked {
+            assert!(read_file_bytes(&link).is_err());
+            assert!(write_bytes_atomic(&link, b"overwrite").is_err());
+            assert_eq!(fs::read(&target)?, b"secret");
+        }
+
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
     }
 }

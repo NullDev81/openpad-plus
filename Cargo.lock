@@ -3352,7 +3352,7 @@ dependencies = [
 
 [[package]]
 name = "openpad-plus-core"
-version = "2.13.1"
+version = "2.13.2"
 dependencies = [
  "fancy-regex",
  "memmap2",
@@ -3362,7 +3362,7 @@ dependencies = [
 
 [[package]]
 name = "openpad-plus-engines"
-version = "2.13.1"
+version = "2.13.2"
 dependencies = [
  "chardetng",
  "encoding_rs",
@@ -3382,7 +3382,7 @@ dependencies = [
 
 [[package]]
 name = "openpad-plus-ui"
-version = "2.13.1"
+version = "2.13.2"
 dependencies = [
  "gpui",
  "gpui_platform",

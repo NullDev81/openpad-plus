@@ -43,8 +43,18 @@ const MAX_RECOVER_TABS: usize = 32;
 const MAX_SAVED_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DIRTY_HASH_BYTES: usize = 16 * 1024 * 1024;
 
+pub const UI_FONT: &str = "Segoe UI";
+pub const DEFAULT_EDITOR_FONT: &str = "Consolas";
+pub const DEFAULT_FONT_SIZE: f32 = 15.0;
+pub const MIN_FONT_SIZE: f32 = 12.0;
+pub const MAX_FONT_SIZE: f32 = 22.0;
+
 fn read_bounded_string(path: &Path, max_bytes: u64) -> Option<String> {
     use std::io::Read;
+    let link_meta = fs::symlink_metadata(path).ok()?;
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        return None;
+    }
     let file = fs::File::open(path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > max_bytes {
@@ -64,7 +74,7 @@ fn sanitize_font_family(raw: &str) -> String {
         .collect();
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
-        "Consolas".to_owned()
+        DEFAULT_EDITOR_FONT.to_owned()
     } else {
         trimmed.to_owned()
     }
@@ -262,8 +272,8 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme_tone: ThemeTone::Dark,
-            font_family: "Consolas".to_owned(),
-            font_size: 15.0,
+            font_family: DEFAULT_EDITOR_FONT.to_owned(),
+            font_size: DEFAULT_FONT_SIZE,
             word_wrap: false,
             tab_size: 4,
             show_line_numbers: true,
@@ -311,18 +321,18 @@ impl AppSettings {
 
     pub fn zoom_percent(&self) -> u32 {
         let fs = if self.font_size.is_finite() {
-            self.font_size.clamp(12.0, 22.0)
+            self.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
         } else {
-            15.0
+            DEFAULT_FONT_SIZE
         };
-        ((fs / 15.0) * 100.0).round() as u32
+        ((fs / DEFAULT_FONT_SIZE) * 100.0).round() as u32
     }
 
     pub fn clamp_font_size(&mut self) {
         self.font_size = if self.font_size.is_finite() {
-            self.font_size.clamp(12.0, 22.0).round()
+            self.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE).round()
         } else {
-            15.0
+            DEFAULT_FONT_SIZE
         };
     }
 }
@@ -422,7 +432,16 @@ pub struct ThemePalette {
     pub lavender: u32,
     pub mint: u32,
     pub coral: u32,
+    pub danger: u32,
+    pub danger_bg: u32,
+    pub danger_border: u32,
     pub selection_bg: u32,
+    pub match_active_bg: u32,
+    pub match_bg: u32,
+    pub diff_insert_bg: u32,
+    pub diff_delete_bg: u32,
+    pub scrollbar_thumb: u32,
+    pub keycap_bg: u32,
     pub keyword_color: u32,
     pub tag_color: u32,
     pub attr_color: u32,
@@ -455,7 +474,16 @@ impl ThemePalette {
                 lavender: 0xC4B5FDFF,
                 mint: 0xA6E3A1FF,
                 coral: 0xF5A97FFF,
+                danger: 0xF38BA8FF,
+                danger_bg: 0xF38BA824,
+                danger_border: 0xF38BA866,
                 selection_bg: 0x89B4FA38,
+                match_active_bg: 0xF5A97F44,
+                match_bg: 0x89B4FA2E,
+                diff_insert_bg: 0xA6E3A11F,
+                diff_delete_bg: 0xF38BA81F,
+                scrollbar_thumb: 0xFFFFFF2E,
+                keycap_bg: 0xFFFFFF14,
                 keyword_color: 0x89B4FAFF,
                 tag_color: 0xF38BA8FF,
                 attr_color: 0xC4B5FDFF,
@@ -484,7 +512,16 @@ impl ThemePalette {
                 lavender: 0x6D28D9FF,
                 mint: 0x15803DFF,
                 coral: 0xC2410CFF,
+                danger: 0xBE123CFF,
+                danger_bg: 0xBE123C1A,
+                danger_border: 0xBE123C55,
                 selection_bg: 0x2563EB2E,
+                match_active_bg: 0xF59E0B33,
+                match_bg: 0x2563EB22,
+                diff_insert_bg: 0x16A34A1F,
+                diff_delete_bg: 0xDC26261F,
+                scrollbar_thumb: 0x1E202633,
+                keycap_bg: 0x1E202614,
                 keyword_color: 0x1D4ED8FF,
                 tag_color: 0xBE123CFF,
                 attr_color: 0x6D28D9FF,
@@ -616,6 +653,31 @@ impl TabState {
         Ok(tab)
     }
 
+    /// Creates an in-memory tab without a WAL file (fallback for read-only storage).
+    pub fn new_in_memory(id: u64, title: impl Into<String>, wal_path: PathBuf) -> Self {
+        let document = Document::in_memory("");
+        let saved_doc_version = document.version();
+        Self {
+            id,
+            title: title.into(),
+            file_path: None,
+            encoding_name: "UTF-8",
+            line_ending: default_line_ending(),
+            saved_snapshot: String::new(),
+            saved_version: 1,
+            saved_doc_version,
+            saved_len: 0,
+            saved_crc32: checksum(b""),
+            saved_line_ending: default_line_ending(),
+            document,
+            cursor_byte: 0,
+            selection_anchor: None,
+            preferred_col: None,
+            dirty: false,
+            wal_path,
+        }
+    }
+
     pub fn open_from_disk(id: u64, file_path: PathBuf, wal_path: PathBuf) -> io::Result<Self> {
         let bytes = read_file_bytes(&file_path)?;
         let (decoded, enc_name) = decode_to_utf8(&bytes);
@@ -723,6 +785,12 @@ impl TabState {
         };
         for entry in entries.flatten() {
             let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
             if path.extension().and_then(|s| s.to_str()) != Some("wal") {
                 continue;
             }
@@ -1290,6 +1358,27 @@ impl TabState {
             .to_owned()
     }
 
+    /// Reads at most `max_bytes` of `line_idx` without cloning ultra-long single lines.
+    /// Returns `(display_text, was_truncated)`.
+    pub fn line_display_prefix(&self, line_idx: usize, max_bytes: usize) -> (String, bool) {
+        if line_idx >= self.document.text.len_lines() {
+            return (String::new(), false);
+        }
+        let line = self.document.text.line(line_idx);
+        let total = line.len_bytes();
+        let truncated = total > max_bytes;
+        let mut end = total.min(max_bytes);
+        while end > 0 && line.char_to_byte(line.byte_to_char(end)) != end {
+            end -= 1;
+        }
+        let text = line
+            .byte_slice(..end)
+            .to_string()
+            .trim_end_matches(&['\r', '\n'][..])
+            .to_owned();
+        (text, truncated)
+    }
+
     pub fn convert_line_endings(&mut self, target: LineEnding) -> io::Result<()> {
         let target = if target == LineEnding::Cr {
             LineEnding::Lf
@@ -1547,6 +1636,24 @@ mod tests {
 
         let _ = fs::remove_file(wal2);
         let _ = fs::remove_file(disk);
+        Ok(())
+    }
+
+    #[test]
+    fn line_display_prefix_and_in_memory_tab_are_safe() -> io::Result<()> {
+        let wal = temp_wal("prefix");
+        let mut tab = TabState::new_in_memory(9, "Untitled 9", wal);
+        assert!(!tab.document.has_wal());
+
+        let long_utf8 = "é".repeat(20_000);
+        tab.replace_all_text(&long_utf8)?;
+        let (prefix, truncated) = tab.line_display_prefix(0, 16 * 1024);
+        assert!(truncated);
+        assert!(prefix.len() <= 16 * 1024);
+        assert!(prefix.chars().all(|c| c == 'é'));
+
+        let missing = std::env::temp_dir().join("openpad-plus-nonexistent-session-dir-check");
+        assert!(TabState::recover_session(&missing)?.is_empty());
         Ok(())
     }
 }

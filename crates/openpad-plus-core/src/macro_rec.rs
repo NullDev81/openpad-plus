@@ -4,6 +4,8 @@ pub const MAX_MACRO_ACTIONS: usize = 2_000;
 pub const MAX_MACRO_TEXT_BYTES: usize = 64 * 1024;
 /// Hard cap on total actions emitted by `replay_steps` to prevent UI freezes/OOM.
 pub const MAX_REPLAY_STEPS: usize = 10_000;
+/// Hard cap on total inserted text bytes emitted by `replay_steps` (1 MB).
+pub const MAX_REPLAY_BYTES: usize = 1024 * 1024;
 
 /// Lightweight editor actions captured by `MacroRecorder` and replayed on demand.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,7 +84,8 @@ impl MacroRecorder {
         self.actions.push(action);
     }
 
-    /// Returns the recorded action sequence repeated `times` times, capped at `MAX_REPLAY_STEPS`.
+    /// Returns the recorded action sequence repeated `times` times, capped at
+    /// `MAX_REPLAY_STEPS` actions and `MAX_REPLAY_BYTES` of inserted text.
     pub fn replay_steps(&self, times: usize) -> Vec<MacroAction> {
         if times == 0 || self.actions.is_empty() {
             return Vec::new();
@@ -92,15 +95,22 @@ impl MacroRecorder {
             .len()
             .saturating_mul(times)
             .min(MAX_REPLAY_STEPS);
-        let mut out = Vec::with_capacity(max_total);
-        let mut remaining = max_total;
-        for _ in 0..times {
-            if remaining == 0 {
-                break;
+        let mut out = Vec::with_capacity(max_total.min(256));
+        let mut emitted_bytes = 0usize;
+        'outer: for _ in 0..times {
+            for action in &self.actions {
+                if out.len() >= max_total {
+                    break 'outer;
+                }
+                if let MacroAction::InsertText(s) = action {
+                    let next_bytes = emitted_bytes.saturating_add(s.len());
+                    if next_bytes > MAX_REPLAY_BYTES {
+                        break 'outer;
+                    }
+                    emitted_bytes = next_bytes;
+                }
+                out.push(action.clone());
             }
-            let take = self.actions.len().min(remaining);
-            out.extend(self.actions[..take].iter().cloned());
-            remaining -= take;
         }
         out
     }
@@ -175,5 +185,23 @@ mod tests {
         // Extreme replay multiplier cannot OOM or hang.
         let steps = rec.replay_steps(usize::MAX);
         assert_eq!(steps.len(), MAX_REPLAY_STEPS);
+    }
+
+    #[test]
+    fn replay_respects_byte_budget() {
+        let mut rec = MacroRecorder::new();
+        rec.start_recording();
+        rec.record(MacroAction::InsertText("z".repeat(MAX_MACRO_TEXT_BYTES)));
+        rec.stop_recording();
+
+        let steps = rec.replay_steps(100);
+        let total_bytes: usize = steps
+            .iter()
+            .map(|a| match a {
+                MacroAction::InsertText(s) => s.len(),
+                _ => 0,
+            })
+            .sum();
+        assert!(total_bytes > 0 && total_bytes <= MAX_REPLAY_BYTES);
     }
 }

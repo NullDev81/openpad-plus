@@ -1,9 +1,14 @@
-use crate::tabs::{SmoothScroller, TabState, ThemePalette, ThemeTone, line_ending_str};
+use crate::tabs::{
+    DEFAULT_EDITOR_FONT, DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE, SmoothScroller, TabState,
+    ThemePalette, ThemeTone, UI_FONT, line_ending_str,
+};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use openpad_plus_core::macro_rec::{MacroAction, MacroRecorder};
 use openpad_plus_engines::autocomplete::AutocompleteEngine;
-use openpad_plus_engines::highlighter::{SyntaxHighlighter, SyntaxLang, TokenKind};
+use openpad_plus_engines::highlighter::{
+    MAX_HIGHLIGHT_BYTES, SyntaxHighlighter, SyntaxLang, TokenKind,
+};
 use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
@@ -13,6 +18,21 @@ const OVERSCAN_LINES: usize = 3;
 const GUTTER_WIDTH: f32 = 60.0;
 const CONTENT_LEFT_PAD: f32 = 12.0;
 const DRAG_AUTOSCROLL_MARGIN: f32 = 28.0;
+const MAX_DISPLAY_LINE_BYTES: usize = 16 * 1024;
+
+/// Replaces NUL bytes with `.` (preserving 1:1 byte length) so binary files render cleanly
+/// without altering the underlying `Rope` bytes shown in Hex view.
+fn sanitize_line_for_display(mut line: String) -> String {
+    if line.as_bytes().contains(&0) {
+        // SAFETY: replacing single ASCII byte 0x00 with ASCII byte b'.' preserves UTF-8 validity.
+        for b in unsafe { line.as_bytes_mut() } {
+            if *b == 0 {
+                *b = b'.';
+            }
+        }
+    }
+    line
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditorEvent {
@@ -224,22 +244,12 @@ fn styled_chunk(
         if is_active {
             el = el
                 .text_color(rgba(palette.text_primary))
-                .bg(if palette.is_light {
-                    rgba(0xF59E0B33)
-                } else {
-                    rgba(0xF5A97F44)
-                })
+                .bg(rgba(palette.match_active_bg))
                 .border_b_1()
                 .border_color(rgba(palette.coral))
                 .rounded(px(3.));
         } else {
-            el = el
-                .bg(if palette.is_light {
-                    rgba(0x2563EB22)
-                } else {
-                    rgba(0x89B4FA2E)
-                })
-                .rounded(px(3.));
+            el = el.bg(rgba(palette.match_bg)).rounded(px(3.));
         }
     } else if selected {
         el = el.bg(rgba(palette.selection_bg));
@@ -265,8 +275,8 @@ impl EditorView {
             active_match_idx: None,
             macro_rec: MacroRecorder::new(),
             palette: ThemePalette::for_tone(ThemeTone::Dark),
-            font_family: "Consolas".into(),
-            font_size: 15.0,
+            font_family: DEFAULT_EDITOR_FONT.into(),
+            font_size: DEFAULT_FONT_SIZE,
             word_wrap: false,
             tab_size: 4,
             show_line_numbers: true,
@@ -293,11 +303,11 @@ impl EditorView {
     ) {
         self.palette = palette;
         let next_font: SharedString = if font_family.trim().is_empty() {
-            "Consolas".into()
+            DEFAULT_EDITOR_FONT.into()
         } else {
             font_family.trim().to_owned().into()
         };
-        let next_size = font_size.clamp(12.0, 22.0);
+        let next_size = font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
         if self.font_family != next_font || (self.font_size - next_size).abs() > f32::EPSILON {
             self.font_family = next_font;
             self.font_size = next_size;
@@ -533,11 +543,23 @@ impl EditorView {
             || self.cached_version != Some(doc_ver)
             || self.cached_lang != lang
         {
-            let text = tab.document.as_string();
-            let spans = self.highlighter.highlight_cached(doc_ver, lang, &text);
-            self.cached_line_segments = build_line_segments(&text, spans);
             let ac_key = (tab_id.wrapping_shl(32)) ^ doc_ver;
-            self.autocomplete.index_if_changed(ac_key, &text);
+            if tab.document.text.len_bytes() > MAX_HIGHLIGHT_BYTES {
+                self.cached_line_segments.clear();
+                let slice = tab.read_byte_slice(0, MAX_HIGHLIGHT_BYTES);
+                let valid_len = match std::str::from_utf8(&slice) {
+                    Ok(s) => s.len(),
+                    Err(e) => e.valid_up_to(),
+                };
+                if let Ok(window_text) = std::str::from_utf8(&slice[..valid_len]) {
+                    self.autocomplete.index_if_changed(ac_key, window_text);
+                }
+            } else {
+                let text = tab.document.as_string();
+                let spans = self.highlighter.highlight_cached(doc_ver, lang, &text);
+                self.cached_line_segments = build_line_segments(&text, spans);
+                self.autocomplete.index_if_changed(ac_key, &text);
+            }
             self.cached_tab_id = Some(tab_id);
             self.cached_version = Some(doc_ver);
             self.cached_lang = lang;
@@ -582,7 +604,8 @@ impl EditorView {
         }
         let line_idx = line_f.max(0.0) as usize;
         let line_start = tab.document.text.line_to_byte(line_idx);
-        let display = tab.line_display_text(line_idx);
+        let (raw_display, _) = tab.line_display_prefix(line_idx, MAX_DISPLAY_LINE_BYTES);
+        let display = sanitize_line_for_display(raw_display);
         if display.is_empty() {
             return line_start;
         }
@@ -1136,7 +1159,9 @@ impl Render for EditorView {
         let has_matches = !self.search_matches.is_empty();
 
         for idx in first_visible..end_visible {
-            let display_line = tab.line_display_text(idx);
+            let (raw_display, line_truncated) =
+                tab.line_display_prefix(idx, MAX_DISPLAY_LINE_BYTES);
+            let display_line = sanitize_line_for_display(raw_display);
             let line_start_byte = tab.document.text.line_to_byte(idx);
             let is_cursor_line = idx == cursor_line_idx;
             let line_end_byte = line_start_byte + display_line.len();
@@ -1275,6 +1300,23 @@ impl Render for EditorView {
                 }
                 if caret_col.is_some() && !caret_drawn {
                     row_children.push(caret_bar(palette.accent, caret_h));
+                }
+                if line_truncated {
+                    row_children.push(
+                        div()
+                            .ml(px(8.))
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(rgba(palette.surface))
+                            .border_1()
+                            .border_color(rgba(palette.hairline))
+                            .font_family(UI_FONT)
+                            .text_size(px(10.5))
+                            .text_color(rgba(palette.text_muted))
+                            .child("… truncated for display")
+                            .into_any_element(),
+                    );
                 }
             }
 
@@ -1430,7 +1472,7 @@ impl Render for EditorView {
                         .bg(rgba(palette.surface))
                         .border_1()
                         .border_color(rgba(palette.active_border))
-                        .font_family("Segoe UI")
+                        .font_family(UI_FONT)
                         .flex()
                         .flex_col()
                         .gap(px(1.))
@@ -1593,11 +1635,7 @@ impl Render for EditorView {
                         .w(px(4.))
                         .h(px(thumb_h))
                         .rounded(px(999.))
-                        .bg(if palette.is_light {
-                            rgba(0x1E202633)
-                        } else {
-                            rgba(0xFFFFFF2E)
-                        }),
+                        .bg(rgba(palette.scrollbar_thumb)),
                 )
             })
             .when(!suggestions.is_empty() && is_editor_focused, |el| {
@@ -1657,7 +1695,8 @@ impl Render for EditorView {
                                             .px(px(6.))
                                             .py(px(1.))
                                             .rounded(px(4.))
-                                            .bg(rgba(0xFFFFFF14))
+                                            .bg(rgba(palette.keycap_bg))
+                                            .font_family(UI_FONT)
                                             .text_size(px(10.5))
                                             .text_color(rgba(palette.text_secondary))
                                             .child("Tab"),
